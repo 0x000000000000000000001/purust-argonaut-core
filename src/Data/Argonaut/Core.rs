@@ -486,18 +486,29 @@ impl<'a> PurustJsonParser<'a> {
         )
     }
 
+    #[inline(always)]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.index).copied()
     }
 
+    #[inline(always)]
     fn whitespace(&mut self) {
-        while matches!(self.peek(), Some(9 | 10 | 13 | 32)) {
+        if let Some(&b) = self.bytes.get(self.index) {
+            if b > b' ' {
+                return;
+            }
+        }
+        while let Some(&b) = self.bytes.get(self.index) {
+            if !matches!(b, 9 | 10 | 13 | 32) {
+                break;
+            }
             self.index += 1;
         }
     }
 
+    #[inline(always)]
     fn take(&mut self, byte: u8) -> bool {
-        if self.peek() == Some(byte) {
+        if self.bytes.get(self.index) == Some(&byte) {
             self.index += 1;
             true
         } else {
@@ -634,8 +645,60 @@ impl<'a> PurustJsonParser<'a> {
         Ok(&self.text[start..self.index])
     }
 
+    #[inline(always)]
+    fn skip_number(&mut self) -> bool {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.index;
+        if i < len && bytes[i] == b'-' {
+            i += 1;
+        }
+        if i >= len {
+            return false;
+        }
+        if bytes[i] == b'0' {
+            i += 1;
+        } else if bytes[i].is_ascii_digit() {
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            return false;
+        }
+        if i < len && bytes[i] == b'.' {
+            i += 1;
+            if i >= len || !bytes[i].is_ascii_digit() {
+                return false;
+            }
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+            i += 1;
+            if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
+            }
+            if i >= len || !bytes[i].is_ascii_digit() {
+                return false;
+            }
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        self.index = i;
+        true
+    }
+
     fn number(&mut self) -> Result<crate::UnknownType, String> {
-        let parsed = self.number_spelling()?.parse::<f64>().ok();
+        let spelling = self.number_spelling()?;
+        if let Some(number) = purust_json_fast_f64(spelling) {
+            return Ok(crate::Value::Number(number));
+        }
+        let parsed = spelling.parse::<f64>().ok();
         // JSON.parse uses IEEE-754 even for integers, including overflow and -0.
         match parsed {
             Some(number) => Ok(crate::Value::Number(number)),
@@ -662,14 +725,18 @@ impl<'a> PurustJsonParser<'a> {
                 Some(b'"') => crate::Value::String(self.string()?),
                 Some(b'-' | b'0'..=b'9') => self.number()?,
                 Some(b'n' | b't' | b'f') => {
-                    let (literal, value) = match self.peek() {
-                        Some(b'n') => ("null", crate::Value::Null),
-                        Some(b't') => ("true", crate::Value::Bool(true)),
-                        _ => ("false", crate::Value::Bool(false)),
+                    let (literal, value): (&[u8], crate::UnknownType) = match self.peek() {
+                        Some(b'n') => (b"null", crate::Value::Null),
+                        Some(b't') => (b"true", crate::Value::Bool(true)),
+                        _ => (b"false", crate::Value::Bool(false)),
                     };
-                    for &expected in literal.as_bytes() {
-                        if !self.take(expected) {
-                            return Err(self.fail("Unexpected token"));
+                    if self.bytes[self.index..].starts_with(literal) {
+                        self.index += literal.len();
+                    } else {
+                        for &expected in literal {
+                            if !self.take(expected) {
+                                return Err(self.fail("Unexpected token"));
+                            }
                         }
                     }
                     value
@@ -755,7 +822,7 @@ pub fn purust_json_parse_text(text: &str) -> Result<crate::UnknownType, String> 
 // Eight independent byte lanes: only quote, backslash and controls terminate
 // a plain run. High UTF-8 bytes of the internal UTF-16 encoding are copied as
 // opaque bytes. Safe slice loads never read past the input, including tails.
-#[inline]
+#[inline(always)]
 fn purust_json_plain_end(bytes: &[u8], mut index: usize) -> usize {
     const ONES: u64 = 0x0101010101010101;
     const HIGH: u64 = 0x8080808080808080;
@@ -766,7 +833,17 @@ fn purust_json_plain_end(bytes: &[u8], mut index: usize) -> usize {
         let special = (quote.wrapping_sub(ONES) & !quote)
             | (slash.wrapping_sub(ONES) & !slash)
             | (word.wrapping_sub(ONES * 0x20) & !word);
-        if special & HIGH != 0 { break; }
+        let hit = special & HIGH;
+        if hit != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                return index + (hit.trailing_zeros() as usize >> 3);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                break;
+            }
+        }
         index += 8;
     }
     while let Some(&byte) = bytes.get(index) {
@@ -812,6 +889,18 @@ mod purust_json_scan_tests {
                 }
             }
         }
+        for sample in [
+            "0", "-0", "0.0", "-0.0", "-0.000", "1", "-1", "42", "19.99", "0.1", "0.2", "0.3",
+            "123456789012345", "-123456789012345", "123456789012.345", "0.00000000000001",
+            "999999999999999", "0.12345678901234", "-0.000125", "1000.000000",
+        ] {
+            let fast = super::purust_json_fast_f64(sample).expect(sample);
+            let std_val: f64 = sample.parse().unwrap();
+            assert_eq!(fast.to_bits(), std_val.to_bits(), "fast_f64 mismatch on {}", sample);
+        }
+        for fallback in ["1234567890123456", "1e10", "1.5E-3", "0.0000000000000001"] {
+            assert!(super::purust_json_fast_f64(fallback).is_none(), "expected fallback on {}", fallback);
+        }
     }
 }
 
@@ -856,20 +945,39 @@ impl<'a> PurustJsonDocument<'a> {
 }
 
 impl PurustJsonIndexer<'_> {
+    #[inline(always)]
     fn string(&mut self) -> Option<()> {
         let start = self.parser.index;
-        if !self.parser.take(b'"') { return None; }
+        let bytes = self.parser.bytes;
+        if bytes.get(start) != Some(&b'"') { return None; }
+        let end = purust_json_plain_end(bytes, start + 1);
+        if bytes.get(end) == Some(&b'"') {
+            self.parser.index = end + 1;
+            let index = self.tokens.len();
+            self.tokens.push(PurustJsonToken {
+                start: start as u32,
+                end: (end + 1) as u32,
+                next: (index + 1) as u32,
+            });
+            return Some(());
+        }
+        self.string_slow(start, end)
+    }
+
+    #[cold]
+    fn string_slow(&mut self, start: usize, mut pos: usize) -> Option<()> {
+        let bytes = self.parser.bytes;
         let mut escaped = false;
         loop {
-            self.parser.index = purust_json_plain_end(self.parser.bytes, self.parser.index);
-            let byte = self.parser.peek()?;
-            self.parser.index += 1;
+            let &byte = bytes.get(pos)?;
+            pos += 1;
             match byte {
                 b'"' => {
+                    self.parser.index = pos;
                     let index = self.tokens.len();
                     self.tokens.push(PurustJsonToken {
                         start: start as u32,
-                        end: self.parser.index as u32 | if escaped { PURUST_JSON_ESCAPED } else { 0 },
+                        end: pos as u32 | if escaped { PURUST_JSON_ESCAPED } else { 0 },
                         next: (index + 1) as u32,
                     });
                     return Some(());
@@ -877,19 +985,21 @@ impl PurustJsonIndexer<'_> {
                 0..=0x1f => return None,
                 b'\\' => {
                     escaped = true;
-                    let escape = self.parser.peek()?;
-                    self.parser.index += 1;
+                    let &escape = bytes.get(pos)?;
+                    pos += 1;
                     match escape {
                         b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                        b'u' => for _ in 0..4 {
-                            if !self.parser.peek()?.is_ascii_hexdigit() { return None; }
-                            self.parser.index += 1;
-                        },
+                        b'u' => {
+                            let hex = bytes.get(pos..pos + 4)?;
+                            if !hex.iter().all(|b| b.is_ascii_hexdigit()) { return None; }
+                            pos += 4;
+                        }
                         _ => return None,
                     }
                 }
                 _ => {}
             }
+            pos = purust_json_plain_end(bytes, pos);
         }
     }
 
@@ -897,14 +1007,14 @@ impl PurustJsonIndexer<'_> {
         self.parser.whitespace();
         let start = self.parser.index;
         let index = self.tokens.len();
-        let first = self.parser.peek()?;
+        let first = *self.parser.bytes.get(start)?;
         match first {
             b'"' => return self.string(),
             b'{' | b'[' => {
                 if depth >= 128 { return None; }
                 let object = first == b'{';
                 let close = if object { b'}' } else { b']' };
-                self.parser.index += 1;
+                self.parser.index = start + 1;
                 self.tokens.push(PurustJsonToken { start: start as u32, ..Default::default() });
                 self.parser.whitespace();
                 let mut count = 0;
@@ -933,9 +1043,10 @@ impl PurustJsonIndexer<'_> {
             }
             b'n' | b't' | b'f' => {
                 let literal: &[u8] = match first { b'n' => b"null", b't' => b"true", _ => b"false" };
-                for &byte in literal { if !self.parser.take(byte) { return None; } }
+                if !self.parser.bytes[start..].starts_with(literal) { return None; }
+                self.parser.index = start + literal.len();
             }
-            b'-' | b'0'..=b'9' => { self.parser.number_spelling().ok()?; }
+            b'-' | b'0'..=b'9' => { if !self.parser.skip_number() { return None; } }
             _ => return None,
         }
         self.tokens.push(PurustJsonToken { start: start as u32, end: self.parser.index as u32, next: (index + 1) as u32 });
@@ -944,58 +1055,144 @@ impl PurustJsonIndexer<'_> {
 }
 
 impl<'a> PurustJsonCursor<'a> {
+    #[inline(always)]
     pub fn kind(self) -> u8 { self.document.text.as_bytes()[self.document.tokens[self.index].start as usize] }
+    #[inline(always)]
     fn string(self) -> Option<std::borrow::Cow<'a, str>> {
         if self.kind() != b'"' { return None; }
         let token = self.document.tokens[self.index];
         if token.end & PURUST_JSON_ESCAPED == 0 {
             return Some(std::borrow::Cow::Borrowed(&self.document.text[token.start as usize + 1..token.end as usize - 1]));
         }
+        self.string_escaped(token)
+    }
+    #[cold]
+    fn string_escaped(self, token: PurustJsonToken) -> Option<std::borrow::Cow<'a, str>> {
         let mut parser = PurustJsonParser { text: self.document.text, bytes: self.document.text.as_bytes(), index: token.start as usize + 1 };
         // Every escape expands to at most its encoded spelling's byte length.
         // The validated tape supplies the bound without another string scan.
         let capacity = (token.end & !PURUST_JSON_ESCAPED) as usize - parser.index - 1;
         Some(std::borrow::Cow::Owned(parser.string_escaped_into(String::with_capacity(capacity)).ok()?))
     }
+    #[inline(always)]
+    pub fn as_string(self) -> Option<String> {
+        let token = self.document.tokens[self.index];
+        if self.document.text.as_bytes()[token.start as usize] != b'"' { return None; }
+        if token.end & PURUST_JSON_ESCAPED == 0 {
+            return Some(self.document.text[token.start as usize + 1..token.end as usize - 1].to_owned());
+        }
+        Some(self.string_escaped(token)?.into_owned())
+    }
+    #[inline(always)]
+    pub fn as_bool(self) -> Option<bool> {
+        match self.kind() {
+            b't' => Some(true),
+            b'f' => Some(false),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    pub fn as_f64(self) -> Option<f64> {
+        let token = self.document.tokens[self.index];
+        if !matches!(self.document.text.as_bytes()[token.start as usize], b'-' | b'0'..=b'9') { return None; }
+        let spelling = &self.document.text[token.start as usize..token.end as usize];
+        if let Some(number) = purust_json_fast_f64(spelling) { return Some(number); }
+        spelling.parse::<f64>().ok()
+    }
+    #[inline(always)]
     pub fn scalar(self, kind: &str) -> Option<crate::UnknownType> {
         match kind {
-            "String" => Some(crate::Value::String(self.string()?.into_owned())),
-            "Boolean" => match self.kind() { b't' => Some(crate::Value::Bool(true)), b'f' => Some(crate::Value::Bool(false)), _ => None },
-            "Int" | "Number" => {
-                if !matches!(self.kind(), b'-' | b'0'..=b'9') { return None; }
-                let token = self.document.tokens[self.index];
-                let spelling = &self.document.text[token.start as usize..token.end as usize];
-                if kind == "Int" {
-                    if let Some(integer) = purust_json_small_int(spelling) { return Some(crate::Value::Int(integer)); }
-                }
-                let number = spelling.parse::<f64>().ok()?;
-                if kind == "Number" { return Some(crate::Value::Number(number)); }
-                if number.is_finite() && number.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&number) {
-                    Some(crate::Value::Int(number as i64))
-                } else { None }
-            }
+            "String" => Some(crate::Value::String(self.as_string()?)),
+            "Boolean" => Some(crate::Value::Bool(self.as_bool()?)),
+            "Number" => Some(crate::Value::Number(self.as_f64()?)),
+            "Int" => Some(crate::Value::Int(self.as_i64()?)),
             // Escaping Json subtrees keep ordinary materialization and aliases.
             _ => None,
         }
     }
-    pub fn string_eq(&self, value: &str) -> Option<bool> {
-        Some(self.string()?.as_ref() == value)
+    #[inline(always)]
+    pub fn as_str_cow(self) -> Option<std::borrow::Cow<'a, str>> {
+        self.string()
     }
+    #[inline(always)]
+    pub fn as_i64(self) -> Option<i64> {
+        let token = self.document.tokens[self.index];
+        if !matches!(self.document.text.as_bytes()[token.start as usize], b'-' | b'0'..=b'9') { return None; }
+        let spelling = &self.document.text[token.start as usize..token.end as usize];
+        if let Some(integer) = purust_json_small_int(spelling) { return Some(integer); }
+        let number = spelling.parse::<f64>().ok()?;
+        if number.is_finite() && number.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&number) {
+            Some(number as i64)
+        } else { None }
+    }
+    #[inline(always)]
+    pub fn for_each_field<F>(self, mut f: F) -> Option<()>
+    where
+        F: FnMut(&str, PurustJsonCursor<'a>),
+    {
+        if self.kind() != b'{' { return None; }
+        let tokens = &self.document.tokens;
+        let text = self.document.text;
+        let mut at = tokens[self.index].end as usize;
+        while at != 0 {
+            let tok = tokens[at];
+            let val = Self { document: self.document, index: at + 1 };
+            if tok.end & PURUST_JSON_ESCAPED == 0 {
+                let key = &text[tok.start as usize + 1..tok.end as usize - 1];
+                f(key, val);
+            } else {
+                let key = Self { document: self.document, index: at }.string()?;
+                f(key.as_ref(), val);
+            }
+            at = tok.next as usize;
+        }
+        Some(())
+    }
+    #[inline(always)]
+    pub fn string_eq(&self, value: &str) -> Option<bool> {
+        let token = self.document.tokens[self.index];
+        if self.document.text.as_bytes()[token.start as usize] != b'"' { return None; }
+        if token.end & PURUST_JSON_ESCAPED == 0 {
+            return Some(&self.document.text[token.start as usize + 1..token.end as usize - 1] == value);
+        }
+        Some(self.string_escaped(token)?.as_ref() == value)
+    }
+    #[inline]
     pub fn fields<const N: usize>(self, keys: [&str; N]) -> Option<[Option<Self>; N]> {
         if self.kind() != b'{' { return None; }
         let mut fields = [None; N];
-        let mut at = self.document.tokens[self.index].end as usize;
-        while at != 0 {
-            let cursor = Self { document: self.document, index: at };
-            let key = cursor.string()?;
-            if let Some(slot) = keys.iter().position(|expected| *expected == key.as_ref()) {
-                // Reverse traversal gives the last normalized spelling of a key.
-                if fields[slot].is_none() { fields[slot] = Some(Self { document: self.document, index: at + 1 }); }
+        let mut remaining = N;
+        let tokens = &self.document.tokens;
+        let text = self.document.text;
+        let mut at = tokens[self.index].end as usize;
+        while at != 0 && remaining != 0 {
+            let tok = tokens[at];
+            if tok.end & PURUST_JSON_ESCAPED == 0 {
+                let key = &text[tok.start as usize + 1..tok.end as usize - 1];
+                for slot in 0..N {
+                    if fields[slot].is_none() && keys[slot] == key {
+                        fields[slot] = Some(Self { document: self.document, index: at + 1 });
+                        remaining -= 1;
+                        break;
+                    }
+                }
+            } else {
+                let key = Self { document: self.document, index: at }.string()?;
+                let key_ref = key.as_ref();
+                for slot in 0..N {
+                    if fields[slot].is_none() && keys[slot] == key_ref {
+                        // Reverse traversal gives the last normalized spelling of a key.
+                        fields[slot] = Some(Self { document: self.document, index: at + 1 });
+                        remaining -= 1;
+                        break;
+                    }
+                }
             }
-            at = self.document.tokens[at].next as usize;
+            at = tok.next as usize;
         }
         Some(fields)
     }
+    #[inline(always)]
     pub fn array(self) -> Option<PurustJsonCursorItems<'a>> {
         if self.kind() != b'[' { return None; }
         Some(PurustJsonCursorItems { cursor: Self { index: self.index + 1, ..self }, remaining: self.document.tokens[self.index].end as usize })
@@ -1042,6 +1239,7 @@ impl<'a> PurustJsonCursor<'a> {
 pub struct PurustJsonCursorItems<'a> { cursor: PurustJsonCursor<'a>, remaining: usize }
 impl<'a> std::iter::Iterator for PurustJsonCursorItems<'a> {
     type Item = PurustJsonCursor<'a>;
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let cursor = self.cursor;
@@ -1049,21 +1247,61 @@ impl<'a> std::iter::Iterator for PurustJsonCursorItems<'a> {
         self.remaining -= 1;
         Some(cursor)
     }
+    #[inline(always)]
     fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
 }
 impl std::iter::ExactSizeIterator for PurustJsonCursorItems<'_> {}
 
+// Exact IEEE-754 fast path for validated plain decimal spellings with <= 15
+// total digits and no exponent: both mantissa (< 10^15 < 2^53) and 10^frac
+// (frac <= 15 <= 22) are exact in f64, so one IEEE-754 division produces the
+// exact correctly-rounded result (including -0.0).
+#[inline(always)]
+fn purust_json_fast_f64(spelling: &str) -> Option<f64> {
+    const POW10: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let bytes = spelling.as_bytes();
+    let mut i = 0;
+    let negative = if bytes.first() == Some(&b'-') { i = 1; true } else { false };
+    let mut mant: u64 = 0;
+    let mut digits: usize = 0;
+    let mut frac: usize = 0;
+    let mut seen_dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            digits += 1;
+            if digits > 15 { return None; }
+            mant = mant * 10 + (b - b'0') as u64;
+            if seen_dot { frac += 1; }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if digits == 0 { return None; }
+    let val = if frac == 0 { mant as f64 } else { (mant as f64) / POW10[frac] };
+    Some(if negative { -val } else { val })
+}
+
 // Only already-validated, plain decimal Int spellings take this path. Decimal
 // points, exponents and all other cases retain the ordinary IEEE-754 conversion
 // and range check (including values which round to an integral Number).
+#[inline(always)]
 fn purust_json_small_int(spelling: &str) -> Option<i64> {
     let bytes = spelling.as_bytes();
     let negative = bytes.first() == Some(&b'-');
     let digits = if negative { &bytes[1..] } else { bytes };
     if digits.is_empty() || digits.len() > 10 { return None; }
-    let magnitude = digits.iter().try_fold(0i64, |value, &byte| {
-        byte.is_ascii_digit().then(|| value * 10 + (byte - b'0') as i64)
-    })?;
+    let mut magnitude: i64 = 0;
+    for &byte in digits {
+        if !byte.is_ascii_digit() { return None; }
+        magnitude = magnitude * 10 + (byte - b'0') as i64;
+    }
     let value = if negative { -magnitude } else { magnitude };
     (-2147483648..=2147483647).contains(&value).then_some(value)
 }
