@@ -14,6 +14,7 @@ import Effect (Effect)
 import Effect.Console (log)
 import Foreign.Object as Obj
 import Partial.Unsafe (unsafePartial)
+import Test.CompactDom as CompactDom
 import Test.QuickCheck (class Testable, Result, quickCheck, quickCheck', (<?>))
 import Test.QuickCheck.Gen (Gen)
 
@@ -167,3 +168,5 @@ main = do
   toTest
   log "jsonParser tests"
   parserTest
+  log "compact DOM tests"
+  CompactDom.main

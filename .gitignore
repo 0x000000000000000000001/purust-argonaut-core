@@ -16,3 +16,6 @@ package-lock.json
 .DS_Store
 .spago
 .psc-ide-port
+
+.cache/
+tmp/

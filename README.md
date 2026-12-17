@@ -1,16 +1,19 @@
 # Argonaut Core
 
-## Local Go development
+## Rust backend and tests
 
-This checkout is part of the gopurs library family. Use the
-[local Go development guide](../gopurs/README.md#develop-one-library-locally)
-for toolchain setup, sibling dependencies, Spago configuration and Go commands.
-The existing npm, Bower and Dhall commands below retain their JavaScript or
-upstream roles.
+This repository provides the Purust native Rust FFI for `argonaut-core`, with a
+direct JSON parser and native `Json` value operations.
 
-The Go `jsonParser` uses a direct parser with the existing native JSON
-representation and compatible error messages. See the
-[native parser contract and tests](docs/native-parser.md).
+Run the test suite with:
+
+```sh
+./bin/test
+```
+
+Pass `-c` (`./bin/test -c`) to clear `.spago` and `.cache` before fetching
+dependencies, or set `PURUST_BIN=/path/to/purust` to select a specific compiler
+binary.
 
 
 [![CI](https://github.com/purescript-contrib/purescript-argonaut-core/workflows/CI/badge.svg?branch=main)](https://github.com/purescript-contrib/purescript-argonaut-core/actions?query=workflow%3ACI+branch%3Amain)

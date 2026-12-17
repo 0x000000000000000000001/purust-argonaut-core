@@ -1,4 +1,4 @@
-module Main where
+module Test.CompactDom where
 
 -- @dependencies: assert prelude effect console either maybe argonaut-core foreign-object tuples arrays integers foldable-traversable partial st
 import Prelude

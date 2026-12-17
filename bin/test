@@ -1,45 +1,64 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CLEAN=0
 for arg in "$@"; do
-  if [ "$arg" == "-c" ] || [ "$arg" == "--clean" ]; then
-    CLEAN=1
-  fi
+  case "$arg" in
+    -c|--clean) CLEAN=1 ;;
+    *) echo "Usage: bin/test [-c|--clean]" >&2; exit 2 ;;
+  esac
 done
 
-if [ "$CLEAN" == "1" ]; then
-  COMPILER_DIR="../gopurs"
-  echo "=== Recompiling ${COMPILER_DIR} ==="
-  (cd "${COMPILER_DIR}" && npm run build) || { echo "Compiler build failed"; exit 1; }
-fi
-
-# Remove cache for safety
-rm -rf output .spago .cache ../gopurs-*/output ../gopurs-*/.spago ../gopurs-*/.cache
-
-rm -f spago.yaml
-ln -s spago.go.yaml spago.yaml
-
-echo "=== Building project with spago ==="
-spago build || { echo "Spago build failed"; exit 1; }
-
-echo "=== Generating Go code with gopurs ==="
-../gopurs/bin/gopurs --main Test.Main || exit 1
-
-echo "=== Compiling and running Go test binary ==="
-if [ -d "output/main" ]; then
-    cd output
-    rm -f go.mod
-    go mod init gopurs/output > /dev/null 2>&1
-    go mod tidy > /dev/null 2>&1
-    go build -o go_test_app ./main
-    cd ..
-    
-    GOGC=1000 ./output/go_test_app
-else
-    echo "No output/main/main found."
+PURUST_BIN="${PURUST_BIN:-}"
+if [ -z "$PURUST_BIN" ]; then
+  if [ -x "../purust/bin/purust" ]; then
+    PURUST_BIN="$(cd ../purust && pwd)/bin/purust"
+  elif command -v purust >/dev/null 2>&1; then
+    PURUST_BIN="$(command -v purust)"
+  else
+    echo "error: purust compiler not found (set PURUST_BIN or install purust)" >&2
     exit 1
+  fi
 fi
-echo -e "
-✅ Tests passed successfully!"
+COMPILER_DIR="$(cd "$(dirname "$PURUST_BIN")/.." && pwd)"
+
+ensure_spago_deps() {
+  if [ "$CLEAN" = 1 ]; then rm -rf .spago .cache; fi
+  if [ ! -f spago.lock ] || [ ! -d .spago ]; then
+    local shim
+    shim="$(mktemp -d "${TMPDIR:-/tmp}/purust-purs-shim.XXXXXX")"
+    printf '#!/bin/sh\necho 0.15.17\n' > "$shim/purs"
+    chmod +x "$shim/purs"
+    if [ -x "$COMPILER_DIR/node_modules/.bin/spago" ]; then
+      PATH="$shim:$PATH" "$COMPILER_DIR/node_modules/.bin/spago" fetch
+    elif command -v spago >/dev/null 2>&1; then
+      PATH="$shim:$PATH" spago fetch
+    else
+      PATH="$shim:$PATH" npx --yes spago@0.93.45 fetch
+    fi
+    rm -rf "$shim"
+  fi
+}
+
+ensure_spago_deps
+rm -rf output
+
+echo "=== Building Rust workspace with purust ==="
+"$PURUST_BIN" --spago-test --main Test.Main --dev --out output/purust_output
+
+echo "=== Compiling Rust FFI and tests ==="
+cargo build --manifest-path output/purust_output/Cargo.toml
+
+echo "=== Running Argonaut Core tests ==="
+BINARY="output/purust_output/target/debug/purust_output"
+status=0
+node -e 'const { spawnSync } = require("node:child_process"); const result = spawnSync(process.argv[1], [], { stdio: "inherit", timeout: 60000 }); if (result.error) console.error(result.error.message); process.exit(result.status ?? 1);' "$BINARY" > output/actual.stdout 2> output/actual.stderr || status=$?
+cat output/actual.stdout
+if [ "$status" -ne 0 ] || [ -s output/actual.stderr ]; then
+  cat output/actual.stderr >&2
+  echo "[FAILED] Argonaut Core tests exited with status $status" >&2
+  exit 1
+fi
+grep -qF "compact DOM interoperability: Done" output/actual.stdout
+echo "Summary: Argonaut Core tests passed."
