@@ -93,6 +93,7 @@ fn purust_json_value(value: &crate::UnknownType) -> String {
         ),
         crate::Value::NativeArray(_) => format!("[{}]", value.array_iter()
             .map(|item| purust_json_value(&item)).collect::<Vec<_>>().join(",")),
+        crate::Value::EmptyArray => "[]".into(),
         crate::Value::Array(values) => format!(
             "[{}]",
             values.iter().map(purust_json_value).collect::<Vec<_>>().join(",")
@@ -119,7 +120,7 @@ pub fn Data_Argonaut_Core_fromString(value: String) -> crate::UnknownType {
 
 pub fn Data_Argonaut_Core_fromArray(value: crate::UnknownType) -> crate::UnknownType {
     match value.resolve() {
-        crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => value.clone(),
+        crate::Value::EmptyArray | crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => value.clone(),
         _ => panic!("Data.Argonaut.Core: fromArray expects an array"),
     }
 }
@@ -250,7 +251,7 @@ pub fn Data_Argonaut_Core__caseJsonArray(
     value: crate::UnknownType,
 ) -> crate::UnknownType {
     match value.resolve() {
-        crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => on_array(value.clone()),
+        crate::Value::EmptyArray | crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => on_array(value.clone()),
         _ => default,
     }
 }
@@ -283,7 +284,7 @@ pub fn Data_Argonaut_Core_caseJsonImpl(
         crate::Value::String(text) => on_string(text.clone()),
         crate::Value::SharedString(text) => on_string(text.as_str().to_owned()),
         crate::Value::Char(character) => on_string(character.to_string()),
-        crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => on_array(value.clone()),
+        crate::Value::EmptyArray | crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => on_array(value.clone()),
         crate::Value::Class(_) => on_object(purust_json_object(&value)),
         _ => panic!("Data.Argonaut.Core: caseJson on a non-Json value"),
     }
@@ -304,7 +305,7 @@ fn purust_json_rank(value: &crate::UnknownType) -> JsonRank {
         crate::Value::Bool(_) => JsonRank::Boolean,
         crate::Value::Int(_) | crate::Value::Number(_) => JsonRank::Number,
         crate::Value::String(_) | crate::Value::SharedString(_) | crate::Value::Char(_) => JsonRank::String,
-        crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => JsonRank::Array,
+        crate::Value::EmptyArray | crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => JsonRank::Array,
         crate::Value::Class(_) => JsonRank::Object,
         _ => panic!("Data.Argonaut.Core: compare on a non-Json value"),
     }
@@ -333,6 +334,7 @@ fn purust_json_string_units(value: &crate::UnknownType) -> Vec<u16> {
 fn purust_json_array_values(value: &crate::UnknownType) -> Vec<crate::UnknownType> {
     match value.resolve() {
         crate::Value::NativeArray(_) => value.array_iter().collect(),
+        crate::Value::EmptyArray => Vec::new(),
         crate::Value::Array(values) => values.iter().cloned().collect(),
         crate::Value::Int32Array(values) => values
             .iter()
@@ -417,7 +419,7 @@ fn purust_json_compare_values(
                 PurustJsonOrdering::Greater
             }
         }
-        crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => {
+        crate::Value::EmptyArray | crate::Value::Array(_) | crate::Value::Int32Array(_) | crate::Value::IntArray(_) | crate::Value::NumberArray(_) | crate::Value::NativeArray(_) => {
             let left_values = purust_json_array_values(left);
             let right_values = purust_json_array_values(right);
             for (left_value, right_value) in left_values.iter().zip(right_values.iter()) {
@@ -768,7 +770,7 @@ impl<'a> PurustJsonParser<'a> {
                         stack.push(PurustJsonFrame::Array(Vec::new()));
                         continue;
                     }
-                    crate::Value::Array(Rc::new(Vec::new()))
+                    crate::Value::EmptyArray
                 }
                 Some(b'{') => {
                     self.index += 1;
@@ -806,7 +808,7 @@ impl<'a> PurustJsonParser<'a> {
                         let Some(PurustJsonFrame::Array(values)) = stack.pop() else {
                             unreachable!()
                         };
-                        crate::Value::Array(Rc::new(values))
+                        crate::mk_array(values)
                     }
                     Some(PurustJsonFrame::Object(fields, key)) => {
                         fields.insert_shared(std::mem::take(key), value);
@@ -1507,7 +1509,7 @@ impl<'a> PurustJsonCursor<'a> {
                 let items = self.array()?;
                 let mut values = Vec::with_capacity(items.len());
                 for item in items { values.push(item.materialize()?); }
-                Some(crate::Value::Array(std::rc::Rc::new(values)))
+                Some(crate::mk_array(values))
             }
             b't' => Some(crate::Value::Bool(true)),
             b'f' => Some(crate::Value::Bool(false)),
@@ -1633,6 +1635,7 @@ fn purust_canonical_value(value: &crate::UnknownType) -> String {
         ),
         crate::Value::NativeArray(_) => format!("[{}]", value.array_iter()
             .map(|item| purust_canonical_value(&item)).collect::<Vec<_>>().join(",")),
+        crate::Value::EmptyArray => "[]".into(),
         crate::Value::Array(values) => format!(
             "[{}]",
             values
